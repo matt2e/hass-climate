@@ -93,17 +93,26 @@ FAN_CYCLE_RECOVERY_MARGIN = 0.3  # stop once the needy room is this far past tar
 FAN_CYCLE_MAX_RUNTIME = timedelta(minutes=45)  # hard cap per session
 FAN_CYCLE_COOLDOWN = timedelta(minutes=30)  # no restart after capping out
 
+# Secondary rooms are held within this many degrees of the target (above it
+# when cooling, below it when heating).
+SECONDARY_TEMP_OFFSET = 2.0
+
 # Fan boost: the vent count sets the base fan speed, but when the house falls
 # far behind its target the unit is run on "high" regardless. The gap is the
 # worst primary/custom room's distance past its target (current - target when
 # cooling, target - current when heating). Hysteresis between the on and off
 # thresholds plus a minimum dwell in each state keep the fan from flapping as
 # room readings swing across a compressor cycle.
-FAN_BOOST_GAP_ON = 1.5  # start boosting once this far behind
-FAN_BOOST_GAP_OFF = 0.8  # stop once caught back up to within this
+#
+# The on thresholds sit above the secondary band (SECONDARY_TEMP_OFFSET plus
+# the satisfaction tolerance), so a room that is merely promoted from
+# secondary to primary, and whose gap jumps to the edge of that band, can't
+# switch the fan to "high" on its own.
+FAN_BOOST_GAP_ON = SECONDARY_TEMP_OFFSET + 0.5  # start once this far behind
+FAN_BOOST_GAP_OFF = 1.8  # stop once caught back up to within this
 # bedtime favours quiet: only boost when badly behind
-FAN_BOOST_BEDTIME_GAP_ON = 2.5
-FAN_BOOST_BEDTIME_GAP_OFF = 1.5
+FAN_BOOST_BEDTIME_GAP_ON = SECONDARY_TEMP_OFFSET + 1.0
+FAN_BOOST_BEDTIME_GAP_OFF = 2.0
 # raw open vent-equivalents (before the cooling scale) needed to boost, so
 # "high" never blows through just one or two vents
 FAN_BOOST_MIN_VENTS = 4.0
@@ -1066,9 +1075,9 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
 
     def _target_secondary_temp(self) -> float | None:
         if self.hvac_mode == HVACMode.HEAT:
-            return max(self._target_temp - 2, 16)
+            return max(self._target_temp - SECONDARY_TEMP_OFFSET, 16)
         if self.hvac_mode in {HVACMode.COOL, HVACMode.FAN_ONLY}:
-            return min(self._target_temp + 2, 28)
+            return min(self._target_temp + SECONDARY_TEMP_OFFSET, 28)
         return self._target_temp
 
     async def _read_demand_room_temp(self, room: Room) -> float | None:
