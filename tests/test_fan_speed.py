@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from homeassistant.components.climate import HVACMode
+from datetime import datetime, timedelta
 
-from custom_components.matt_thermostat.climate import RoomMode, RoomState
+import pytest
+from homeassistant.components.climate import HVACAction, HVACMode
+from homeassistant.const import STATE_OFF, STATE_ON
 
-from .conftest import make_parent
+from custom_components.matt_thermostat.climate import (
+    FAN_BOOST_MIN_DWELL,
+    RoomMode,
+    RoomState,
+)
+
+from .conftest import make_hass, make_parent, make_rooms, setup_feedback_switches
 
 
 class TestCalculateFanSpeed:
@@ -130,3 +138,326 @@ class TestCalculateFanSpeed:
         )
         # 2 + 1 = 3 vents * 1.0 = 3.0 → medium
         assert parent.calculate_fan_speed() == "medium"
+
+
+def _boost_parent(hvac_mode: HVACMode = HVACMode.COOL, hass=None):
+    """Living Room + Office primary, unsatisfied, fully open: 4 vents.
+
+    4 raw vents is exactly FAN_BOOST_MIN_VENTS, and the base speed is "auto"
+    in COOL (4 * 0.5 = 2.0) and "medium" in HEAT (4 * 1.0 = 4.0), so any
+    "high" seen here comes from the boost.
+    """
+    parent = make_parent(hass, hvac_mode=hvac_mode)
+    rooms = parent._rooms
+    for room in (rooms[0], rooms[2]):
+        parent._room_states[room.name] = RoomState(
+            mode=RoomMode.PRIMARY, cover_pos=100, is_satisfied=False
+        )
+    return parent
+
+
+def _age_boost_dwell(parent) -> None:
+    """Pretend the last boost state change happened over a dwell ago."""
+    parent._fan_boost_changed_at = (
+        datetime.now() - FAN_BOOST_MIN_DWELL - timedelta(seconds=1)
+    )
+
+
+def _fan_modes(hass) -> list[str]:
+    return [
+        c[0][2]["fan_mode"]
+        for c in hass.services.async_call.call_args_list
+        if c[0][:2] == ("climate", "set_fan_mode")
+    ]
+
+
+class TestFanBoost:
+    def test_no_gap_keeps_base_speed(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed() == "auto"
+        assert parent._fan_boost_active is False
+
+    def test_enters_at_threshold_holds_and_exits(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=1.4) == "auto"
+        assert parent.calculate_fan_speed(gap=1.5) == "high"
+        assert parent._fan_boost_active is True
+
+        _age_boost_dwell(parent)
+        # inside the hysteresis band: stays boosted
+        assert parent.calculate_fan_speed(gap=1.2) == "high"
+        assert parent.calculate_fan_speed(gap=0.9) == "high"
+        assert parent.calculate_fan_speed(gap=0.8) == "auto"
+        assert parent._fan_boost_active is False
+
+    def test_bedtime_needs_bigger_gap(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.4, bedtime=True) == "auto"
+        assert parent.calculate_fan_speed(gap=2.5, bedtime=True) == "high"
+
+        _age_boost_dwell(parent)
+        assert parent.calculate_fan_speed(gap=1.6, bedtime=True) == "high"
+        assert parent.calculate_fan_speed(gap=1.5, bedtime=True) == "auto"
+
+    def test_no_boost_under_min_vents(self):
+        """Living Room (2) + Bedroom (1) = 3 vents: never boosted."""
+        parent = make_parent(hvac_mode=HVACMode.COOL)
+        rooms = parent._rooms
+        parent._room_states[rooms[0].name] = RoomState(
+            mode=RoomMode.PRIMARY, cover_pos=100, is_satisfied=False
+        )
+        parent._room_states[rooms[1].name] = RoomState(
+            mode=RoomMode.SECONDARY, cover_pos=100, is_satisfied=True
+        )
+        assert parent.calculate_fan_speed(gap=3.0) == "auto"
+        assert parent._fan_boost_active is False
+
+    def test_vents_closing_ends_boost_within_dwell(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+
+        # Office satisfied and its vent closed: 2 vents left
+        office = parent._rooms[2].name
+        parent._room_states[office].cover_pos = 0
+        parent._room_states[office].is_satisfied = True
+        assert parent.calculate_fan_speed(gap=2.0) == "auto"
+        assert parent._fan_boost_active is False
+
+    def test_dwell_blocks_quick_exit(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+        # gap collapses straight away, but the boost must run a full dwell
+        assert parent.calculate_fan_speed(gap=0.2) == "high"
+        _age_boost_dwell(parent)
+        assert parent.calculate_fan_speed(gap=0.2) == "auto"
+
+    def test_dwell_blocks_quick_reentry(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+        _age_boost_dwell(parent)
+        assert parent.calculate_fan_speed(gap=0.5) == "auto"
+        # gap jumps back up, but the boost must stay off for a full dwell
+        assert parent.calculate_fan_speed(gap=2.0) == "auto"
+        _age_boost_dwell(parent)
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+
+    def test_heat_boosts_over_base_speed(self):
+        parent = _boost_parent(HVACMode.HEAT)
+        assert parent.calculate_fan_speed(gap=1.4) == "medium"
+        assert parent.calculate_fan_speed(gap=1.5) == "high"
+
+    def test_clears_when_ac_turns_off(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+        for state in parent._room_states.values():
+            state.is_satisfied = True
+        assert parent.calculate_fan_speed(gap=2.0) is None
+        assert parent._fan_boost_active is False
+        # cleared, not just switched off: no dwell carried into the next run
+        assert parent._fan_boost_changed_at is None
+
+
+class TestFanBoostGap:
+    def test_cool_gap_is_above_target(self):
+        parent = make_parent(hvac_mode=HVACMode.COOL)
+        assert parent._max_gap(None, 23.5, 22.0) == 1.5
+        assert parent._max_gap(1.5, 22.5, 22.0) == 1.5
+        assert parent._max_gap(1.5, 24.0, 22.0) == 2.0
+
+    def test_heat_gap_is_below_target(self):
+        parent = make_parent(hvac_mode=HVACMode.HEAT)
+        assert parent._max_gap(None, 20.5, 22.0) == 1.5
+        assert parent._max_gap(None, 23.0, 22.0) == -1.0
+
+    def test_fan_only_never_has_gap(self):
+        parent = make_parent(hvac_mode=HVACMode.FAN_ONLY)
+        assert parent._max_gap(None, 30.0, 22.0) is None
+
+
+def _boost_hass(temps: dict[str, float], **kwargs):
+    return make_hass(
+        room_temps={
+            "sensor.living_room_temp": temps.get("living", 22.0),
+            "sensor.bedroom_temp": temps.get("bedroom", 22.0),
+            "sensor.office_temp": temps.get("office", 22.0),
+        },
+        cover_positions={
+            "cover.living_room_vent": 100,
+            "cover.bedroom_vent": 100,
+            "cover.office_vent": 100,
+        },
+        light_states={
+            "light.living_room": STATE_ON,
+            "light.office": STATE_ON,
+        },
+        real_climate_action=HVACAction.COOLING,
+        real_climate_state=HVACMode.COOL,
+        **kwargs,
+    )
+
+
+def _lights_on(parent) -> None:
+    for room in parent._rooms:
+        if room.light_entity:
+            parent._room_states[room.name].light_on = True
+
+
+class TestFanBoostControlLoop:
+    @pytest.mark.asyncio
+    async def test_cool_boosts_on_hottest_primary(self):
+        hass = _boost_hass({"living": 23.6, "office": 22.5})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.COOL)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+
+        await parent._async_control_real_climate()
+
+        assert _fan_modes(hass) == ["high"]
+        assert parent._fan_boost_active is True
+
+    @pytest.mark.asyncio
+    async def test_cool_small_gap_not_boosted(self):
+        hass = _boost_hass({"living": 23.4, "office": 22.5})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.COOL)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+
+        await parent._async_control_real_climate()
+
+        assert _fan_modes(hass) != ["high"]
+        assert parent._fan_boost_active is False
+
+    @pytest.mark.asyncio
+    async def test_heat_mirrors_cool(self):
+        hass = _boost_hass({"living": 20.4, "office": 21.5})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.HEAT)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+
+        await parent._async_control_real_climate()
+
+        assert _fan_modes(hass) == ["high"]
+
+    @pytest.mark.asyncio
+    async def test_heat_room_above_target_not_boosted(self):
+        hass = _boost_hass({"living": 23.6, "office": 21.5})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.HEAT)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+
+        await parent._async_control_real_climate()
+
+        assert "high" not in _fan_modes(hass)
+
+    @pytest.mark.asyncio
+    async def test_custom_room_uses_its_own_target(self):
+        """Office at 21.6 is fine against 22 but 1.6 behind its own 20."""
+        hass = _boost_hass({"living": 22.5, "office": 21.6})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.COOL)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+        office = parent._child_thermostats["Office"]
+        office._hvac_mode = HVACMode.COOL
+        office._target_temp = 20.0
+
+        await parent._async_control_real_climate()
+
+        assert parent._room_states["Office"].mode == RoomMode.CUSTOM
+        assert _fan_modes(hass) == ["high"]
+
+    @pytest.mark.asyncio
+    async def test_bedtime_uses_bedtime_thresholds(self):
+        """Bedtime makes Bedroom the only primary; give it 4 vents so the
+        vent floor is met and only the gap threshold decides."""
+        rooms = make_rooms()
+        rooms[1].vents = 4
+        hass = _boost_hass({"bedroom": 24.0, "living": 23.0}, bedtime=STATE_ON)
+        parent = make_parent(
+            hass, rooms=rooms, target_temp=22.0, hvac_mode=HVACMode.COOL
+        )
+        setup_feedback_switches(hass)
+
+        # 2.0 behind: enough by day, not at bedtime
+        await parent._async_control_real_climate()
+        assert "high" not in _fan_modes(hass)
+        assert parent._fan_boost_active is False
+
+    @pytest.mark.asyncio
+    async def test_bedtime_boosts_when_far_behind(self):
+        rooms = make_rooms()
+        rooms[1].vents = 4
+        hass = _boost_hass({"bedroom": 24.6, "living": 23.0}, bedtime=STATE_ON)
+        parent = make_parent(
+            hass, rooms=rooms, target_temp=22.0, hvac_mode=HVACMode.COOL
+        )
+        setup_feedback_switches(hass)
+
+        await parent._async_control_real_climate()
+        assert _fan_modes(hass) == ["high"]
+
+    @pytest.mark.asyncio
+    async def test_status_text_marks_boost(self):
+        hass = _boost_hass({"living": 23.6, "office": 22.5})
+        parent = make_parent(hass, target_temp=22.0, hvac_mode=HVACMode.COOL)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+
+        await parent._async_control_real_climate()
+
+        outputs = [
+            c[0][2]["value"]
+            for c in hass.services.async_call.call_args_list
+            if c[0][:2] == ("input_text", "set_value")
+        ]
+        assert outputs[-1].startswith("⇈ ")
+
+    @pytest.mark.asyncio
+    async def test_clears_in_manual_mode(self):
+        hass = _boost_hass({"living": 23.6}, manual=STATE_ON)
+        parent = _boost_parent(hass=hass)
+        parent._fan_boost_active = True
+        parent._fan_boost_changed_at = datetime.now()
+
+        await parent._async_control_real_climate()
+
+        assert parent._fan_boost_active is False
+        assert parent._fan_boost_changed_at is None
+
+    @pytest.mark.asyncio
+    async def test_clears_when_away(self):
+        hass = _boost_hass({"living": 23.6}, presence=STATE_OFF)
+        parent = _boost_parent(hass=hass)
+        setup_feedback_switches(hass)
+        parent._fan_boost_active = True
+        parent._fan_boost_changed_at = datetime.now()
+
+        await parent._async_control_real_climate()
+
+        assert parent._fan_boost_active is False
+        assert parent._fan_boost_changed_at is None
+        assert "high" not in _fan_modes(hass)
+
+    @pytest.mark.asyncio
+    async def test_clears_when_parent_off(self):
+        hass = _boost_hass({"living": 23.6})
+        parent = _boost_parent(HVACMode.OFF, hass=hass)
+        setup_feedback_switches(hass)
+        parent._fan_boost_active = True
+        parent._fan_boost_changed_at = datetime.now()
+
+        await parent._async_control_real_climate()
+
+        assert parent._fan_boost_active is False
+        assert "high" not in _fan_modes(hass)
+
+    @pytest.mark.asyncio
+    async def test_clears_on_hvac_mode_change(self):
+        hass = _boost_hass({"living": 22.0})
+        parent = _boost_parent(hass=hass)
+        setup_feedback_switches(hass)
+        parent._fan_boost_active = True
+        parent._fan_boost_changed_at = datetime.now()
+
+        await parent.async_set_hvac_mode(HVACMode.HEAT)
+
+        assert parent._fan_boost_active is False
