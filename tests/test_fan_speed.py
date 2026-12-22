@@ -324,7 +324,7 @@ class TestFanBoostControlLoop:
 
         await parent._async_control_real_climate()
 
-        assert _fan_modes(hass) != ["high"]
+        assert "high" not in _fan_modes(hass)
         assert parent._fan_boost_active is False
 
     @pytest.mark.asyncio
@@ -461,3 +461,86 @@ class TestFanBoostControlLoop:
         await parent.async_set_hvac_mode(HVACMode.HEAT)
 
         assert parent._fan_boost_active is False
+
+
+def _living_in_grace(parent, minutes: float) -> None:
+    """Living Room's sensor has been unavailable for ``minutes``."""
+    parent._room_states["Living Room"].sensor_unavailable_since = (
+        datetime.now() - timedelta(minutes=minutes)
+    )
+
+
+class TestFanBoostSensorGrace:
+    """A demand room's sensor briefly out must not read as 'caught up'."""
+
+    def test_hold_keeps_boost_after_dwell(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+        _age_boost_dwell(parent)
+        assert parent.calculate_fan_speed(gap=None, hold_boost=True) == "high"
+        assert parent.calculate_fan_speed(gap=0.2, hold_boost=True) == "high"
+        assert parent.calculate_fan_speed(gap=None) == "auto"
+
+    def test_hold_does_not_start_boost(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0, hold_boost=True) == "auto"
+        assert parent._fan_boost_active is False
+
+    def test_hold_still_honours_vent_floor(self):
+        parent = _boost_parent()
+        assert parent.calculate_fan_speed(gap=2.0) == "high"
+        office = parent._rooms[2].name
+        parent._room_states[office].cover_pos = 0
+        parent._room_states[office].is_satisfied = True
+        assert parent.calculate_fan_speed(gap=None, hold_boost=True) == "auto"
+
+    @pytest.mark.asyncio
+    async def test_boost_held_while_hot_room_in_grace(self):
+        hass = _boost_hass(
+            {"office": 22.5}, unavailable_sensors=["sensor.living_room_temp"]
+        )
+        parent = _boost_parent(hass=hass)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+        _living_in_grace(parent, 2)
+        parent._fan_boost_active = True
+        _age_boost_dwell(parent)
+
+        await parent._async_control_real_climate()
+
+        assert parent._room_states["Living Room"].is_satisfied is False
+        assert parent._fan_boost_active is True
+        assert _fan_modes(hass) == ["high"]
+
+    @pytest.mark.asyncio
+    async def test_boost_ends_once_room_neutralized(self):
+        hass = _boost_hass(
+            {"office": 22.5}, unavailable_sensors=["sensor.living_room_temp"]
+        )
+        parent = _boost_parent(hass=hass)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+        _living_in_grace(parent, 6)
+        parent._fan_boost_active = True
+        _age_boost_dwell(parent)
+
+        await parent._async_control_real_climate()
+
+        assert parent._room_states["Living Room"].is_satisfied is True
+        assert parent._fan_boost_active is False
+        assert "high" not in _fan_modes(hass)
+
+    @pytest.mark.asyncio
+    async def test_no_new_boost_while_room_in_grace(self):
+        hass = _boost_hass(
+            {"office": 24.0}, unavailable_sensors=["sensor.living_room_temp"]
+        )
+        parent = _boost_parent(hass=hass)
+        setup_feedback_switches(hass)
+        _lights_on(parent)
+        _living_in_grace(parent, 2)
+
+        await parent._async_control_real_climate()
+
+        assert parent._fan_boost_active is False
+        assert "high" not in _fan_modes(hass)
