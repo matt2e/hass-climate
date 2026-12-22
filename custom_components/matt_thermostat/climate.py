@@ -93,6 +93,31 @@ FAN_CYCLE_RECOVERY_MARGIN = 0.3  # stop once the needy room is this far past tar
 FAN_CYCLE_MAX_RUNTIME = timedelta(minutes=45)  # hard cap per session
 FAN_CYCLE_COOLDOWN = timedelta(minutes=30)  # no restart after capping out
 
+# Secondary rooms are held within this many degrees of the target (above it
+# when cooling, below it when heating).
+SECONDARY_TEMP_OFFSET = 2.0
+
+# Fan boost: the vent count sets the base fan speed, but when the house falls
+# far behind its target the unit is run on "high" regardless. The gap is the
+# worst primary/custom room's distance past its target (current - target when
+# cooling, target - current when heating). Hysteresis between the on and off
+# thresholds plus a minimum dwell in each state keep the fan from flapping as
+# room readings swing across a compressor cycle.
+#
+# The on thresholds sit above the secondary band (SECONDARY_TEMP_OFFSET plus
+# the satisfaction tolerance), so a room that is merely promoted from
+# secondary to primary, and whose gap jumps to the edge of that band, can't
+# switch the fan to "high" on its own.
+FAN_BOOST_GAP_ON = SECONDARY_TEMP_OFFSET + 0.5  # start once this far behind
+FAN_BOOST_GAP_OFF = 1.8  # stop once caught back up to within this
+# bedtime favours quiet: only boost when badly behind
+FAN_BOOST_BEDTIME_GAP_ON = SECONDARY_TEMP_OFFSET + 1.0
+FAN_BOOST_BEDTIME_GAP_OFF = 2.0
+# raw open vent-equivalents (before the cooling scale) needed to boost, so
+# "high" never blows through just one or two vents
+FAN_BOOST_MIN_VENTS = 4.0
+FAN_BOOST_MIN_DWELL = timedelta(minutes=15)  # minimum time in each state
+
 # How long a room's temperature sensor may stay unavailable/unknown before we
 # stop trusting the room and neutralize it (see _read_demand_room_temp). Brief
 # dropouts under this window are tolerated so the room keeps its demand.
@@ -496,6 +521,8 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
         self._fan_cycle_active = False
         self._fan_cycle_started_at: datetime | None = None
         self._fan_cycle_blocked_until: datetime | None = None
+        self._fan_boost_active = False
+        self._fan_boost_changed_at: datetime | None = None
         self._temp_lock = asyncio.Lock()
         self._min_temp = min_temp
         self._max_temp = max_temp
@@ -627,6 +654,7 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
         if hvac_mode in {HVACMode.OFF, HVACMode.COOL, HVACMode.HEAT, HVACMode.FAN_ONLY}:
             self._hvac_mode = hvac_mode
             self._end_fan_cycle(clear_block=True)
+            self._clear_fan_boost()
         else:
             _LOGGER.error("Unrecognized hvac mode: %s", hvac_mode)
             return
@@ -691,6 +719,7 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
 
             if manual:
                 self._end_fan_cycle()
+                self._clear_fan_boost()
                 self._reset_all_room_states()
                 return
 
@@ -699,6 +728,7 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
 
             if not presence or self._hvac_mode == HVACMode.OFF:
                 self._reset_all_room_states()
+                self._clear_fan_boost()
                 # Intentionally do not return here — we still need to drive the
                 # underlying AC and covers to their off/idle states. Child
                 # thermostats may also be in a manual mode that requires the AC
@@ -715,10 +745,17 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
             disabled_rooms = []
             primary_current_temp: float | None = None
             most_extreme_temperature = self._target_temp
+            # how far the worst primary/custom room is behind its target
+            fan_boost_gap: float | None = None
+            # A demand room whose sensor is briefly out (inside its grace
+            # window, so still unsatisfied) may be the one driving the gap.
+            # Its reading is unknown, not caught up, so hold the boost as is.
+            fan_boost_hold = False
+            bedtime = self._is_bedtime()
 
             # --- Put each room into the correct sub list ---
             for room in self._rooms:
-                real_mode = self._calculate_room_mode(room, presence)
+                real_mode = self._calculate_room_mode(room, presence, bedtime)
 
                 self._transition_room_to_mode(room, real_mode)
 
@@ -771,7 +808,10 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
 
                 current_temp = await self._read_demand_room_temp(room)
                 if current_temp is None:
+                    if not self._room_states[room.name].is_satisfied:
+                        fan_boost_hold = True
                     continue
+                fan_boost_gap = self._max_gap(fan_boost_gap, current_temp, target_temp)
 
                 await self.async_update_room(
                     room=room, current_temp=current_temp, target_temp=target_temp
@@ -780,6 +820,8 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
             for room in primary_rooms:
                 current_temp = await self._read_demand_room_temp(room)
                 if current_temp is None:
+                    if not self._room_states[room.name].is_satisfied:
+                        fan_boost_hold = True
                     continue
                 if primary_current_temp is None:
                     primary_current_temp = current_temp
@@ -787,6 +829,9 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
                     primary_current_temp = max(primary_current_temp, current_temp)
                 else:
                     primary_current_temp = min(primary_current_temp, current_temp)
+                fan_boost_gap = self._max_gap(
+                    fan_boost_gap, current_temp, self._target_temp
+                )
 
                 await self.async_update_room(
                     room=room, current_temp=current_temp, target_temp=self._target_temp
@@ -835,7 +880,9 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
                 if display_temp is not None:
                     self._attr_current_temperature = display_temp
 
-            fan_speed = self.calculate_fan_speed()
+            fan_speed = self.calculate_fan_speed(
+                gap=fan_boost_gap, bedtime=bedtime, hold_boost=fan_boost_hold
+            )
             if not fan_speed:
                 donor_rooms = self._should_fan_cycle(
                     presence, primary_rooms, secondary_rooms, custom_rooms
@@ -925,8 +972,19 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
         for name in self._room_states:
             self._room_states[name] = RoomState()
 
-    def _calculate_room_mode(self, room: Room, presence: bool) -> RoomMode:
-        """Calculate the current mode of a room."""
+    def _is_bedtime(self) -> bool:
+        """Return whether the bedtime toggle is on."""
+        bedtime_state = self.hass.states.get(self._bedtime_entity_id)
+        return bedtime_state is not None and bedtime_state.state == STATE_ON
+
+    def _calculate_room_mode(
+        self, room: Room, presence: bool, bedtime: bool | None = None
+    ) -> RoomMode:
+        """Calculate the current mode of a room.
+
+        ``bedtime`` lets the control loop read the toggle once per pass; when
+        omitted it is read here.
+        """
         if not presence or self._hvac_mode == HVACMode.OFF:
             return RoomMode.DISABLED
 
@@ -945,8 +1003,8 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
         # are never mislabeled as door-disabled
         room_state.disabled_by_door = False
 
-        bedtime_state = self.hass.states.get(self._bedtime_entity_id)
-        bedtime = bedtime_state is not None and bedtime_state.state == STATE_ON
+        if bedtime is None:
+            bedtime = self._is_bedtime()
         mode = room.bedtime_mode if bedtime else room.standard_mode
 
         if mode == RoomMode.SECONDARY:
@@ -1017,9 +1075,9 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
 
     def _target_secondary_temp(self) -> float | None:
         if self.hvac_mode == HVACMode.HEAT:
-            return max(self._target_temp - 2, 16)
+            return max(self._target_temp - SECONDARY_TEMP_OFFSET, 16)
         if self.hvac_mode in {HVACMode.COOL, HVACMode.FAN_ONLY}:
-            return min(self._target_temp + 2, 28)
+            return min(self._target_temp + SECONDARY_TEMP_OFFSET, 28)
         return self._target_temp
 
     async def _read_demand_room_temp(self, room: Room) -> float | None:
@@ -1281,8 +1339,20 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
                 blocking=False,
             )
 
-    def calculate_fan_speed(self) -> str | None:
-        """Figure out what fan speed to use."""
+    def calculate_fan_speed(
+        self,
+        gap: float | None = None,
+        bedtime: bool = False,
+        hold_boost: bool = False,
+    ) -> str | None:
+        """Figure out what fan speed to use.
+
+        The open vent count sets the base speed. ``gap`` is how far the worst
+        primary/custom room is behind its target (see _max_gap); when it is
+        large enough the fan is boosted to "high" (see _update_fan_boost).
+        ``hold_boost`` means a demand room's reading is briefly missing, so
+        the gap is incomplete and the boost should keep its current state.
+        """
         # Determine if HVAC should be on
         is_on = False
         vents = 0.0
@@ -1299,7 +1369,11 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
                 is_on = True
 
         if not is_on:
+            self._clear_fan_boost()
             return None
+
+        if self._update_fan_boost(gap, bedtime, vents, hold=hold_boost):
+            return "high"
 
         scale = 0.5 if self._hvac_mode == HVACMode.COOL else 1.0
 
@@ -1308,6 +1382,83 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
         if vents * scale >= 3.0:
             return "medium"
         return "auto"
+
+    def _max_gap(
+        self, gap: float | None, current_temp: float, target_temp: float | None
+    ) -> float | None:
+        """Fold one room's distance behind its target into the running max.
+
+        Positive means the room still needs conditioning: above target when
+        cooling, below it when heating. Other modes never boost, so they
+        leave the gap untouched.
+        """
+        if target_temp is None:
+            return gap
+        if self._hvac_mode == HVACMode.COOL:
+            room_gap = current_temp - target_temp
+        elif self._hvac_mode == HVACMode.HEAT:
+            room_gap = target_temp - current_temp
+        else:
+            return gap
+        return room_gap if gap is None else max(gap, room_gap)
+
+    def _update_fan_boost(
+        self, gap: float | None, bedtime: bool, vents: float, hold: bool = False
+    ) -> bool:
+        """Advance the boost state machine and return whether to boost.
+
+        Boost starts once ``gap`` reaches the on threshold and stops once it
+        falls to the off threshold (stricter thresholds at bedtime). Each
+        state is held for at least FAN_BOOST_MIN_DWELL so readings swinging
+        across a compressor cycle can't flip the fan back and forth. Too few
+        open vents ends a boost immediately, since that is the airflow the
+        vent floor protects against, but a restart still honours the dwell.
+
+        ``hold`` (a demand room's sensor is inside its unavailable grace
+        window) freezes the gap-driven transitions: the boost neither starts
+        nor ends on an incomplete gap. The vent floor still applies. The hold
+        lasts at most SENSOR_UNAVAILABLE_GRACE, after which the room is
+        neutralized (satisfied) and no longer holds anything.
+        """
+        if bedtime:
+            gap_on, gap_off = FAN_BOOST_BEDTIME_GAP_ON, FAN_BOOST_BEDTIME_GAP_OFF
+        else:
+            gap_on, gap_off = FAN_BOOST_GAP_ON, FAN_BOOST_GAP_OFF
+
+        now = datetime.now()
+        dwell_elapsed = (
+            self._fan_boost_changed_at is None
+            or now - self._fan_boost_changed_at >= FAN_BOOST_MIN_DWELL
+        )
+        enough_vents = vents >= FAN_BOOST_MIN_VENTS
+
+        if self._fan_boost_active:
+            if not enough_vents or (
+                not hold and dwell_elapsed and (gap is None or gap <= gap_off)
+            ):
+                self._fan_boost_active = False
+                self._fan_boost_changed_at = now
+        elif (
+            not hold
+            and dwell_elapsed
+            and enough_vents
+            and gap is not None
+            and gap >= gap_on
+        ):
+            self._fan_boost_active = True
+            self._fan_boost_changed_at = now
+
+        return self._fan_boost_active
+
+    def _clear_fan_boost(self) -> None:
+        """Drop the boost and its dwell clock.
+
+        Used when the controller stops driving the fan (manual, away, OFF, an
+        hvac mode change) or the unit turns off, so the next run starts from
+        the base speed with no dwell carried over.
+        """
+        self._fan_boost_active = False
+        self._fan_boost_changed_at = None
 
     def _room_temp(self, room: Room) -> float | None:
         """Read a room's current temperature, or None if it can't be trusted.
@@ -1563,6 +1714,8 @@ class ParentThermostat(ClimateEntity, RestoreEntity):
             )
 
         value = "   ".join(summaries)
+        if self._fan_boost_active:
+            value = f"⇈ {value}"
         if self._fan_cycle_active:
             value = f"≋ {value}"
 
